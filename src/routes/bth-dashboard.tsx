@@ -1,0 +1,218 @@
+import { createFileRoute, Link } from "@tanstack/react-router";
+import { useCallback, useEffect, useState } from "react";
+import { useServerFn } from "@tanstack/react-start";
+import { Check, Copy, Eye, LayoutDashboard, MonitorPlay, Radio, RefreshCw, ShieldCheck, Square } from "lucide-react";
+import { AdminPasswordLogin } from "@/components/admin/password-login";
+import { BthAiChat } from "@/components/bth-ai-chat";
+import { BthAppNameEditor } from "@/components/bth-app-name-editor";
+import { BthLabelsEditor } from "@/components/bth-labels-editor";
+import { BthBroadcastControls } from "@/components/bth-broadcast-controls";
+import { useMember } from "@/components/member-provider";
+import { supabase } from "@/integrations/supabase/client";
+import { saveBthPublicBroadcast } from "@/lib/bth-broadcast.functions";
+import {
+  BTH_APP_NAME_SETTING_KEY,
+  DEFAULT_BTH_APP_NAME,
+  normalizeBthAppName,
+  type BthAppName,
+} from "@/lib/bth-app-name";
+import {
+  BTH_LABELS_SETTING_KEY,
+  DEFAULT_BTH_BUTTON_LABELS,
+  normalizeBthButtonLabels,
+  type BthButtonLabels,
+} from "@/lib/bth-labels";
+import { getBthSession, setBthMonitorMounted, setBthPublicState, stopBthSessionBroadcaster, useBthSession } from "@/lib/bth-session";
+import { formatBthViewerCount, getBthOperationalStatus, getBthShareUrl, normalizeBthPublicBroadcast, type BthPublicBroadcast } from "@/lib/bth-stream";
+import { BTH_NOTIFY_CHANNEL, notifyBthPublicRefresh } from "@/lib/bth-webrtc";
+
+export const Route = createFileRoute("/bth-dashboard")({
+  ssr: false,
+  head: () => ({
+    meta: [
+      { title: "لوحة البث المباشر — ALMOGHANI LIVE" },
+      { name: "description", content: "لوحة المالك لمراقبة حالة بث المغني وعدد المشاهدين الحقيقيين." },
+      { property: "og:title", content: "لوحة البث المباشر — ALMOGHANI LIVE" },
+      { property: "og:description", content: "مراقبة حالة البث والمشاهدين وفتح استوديو المغني." },
+      { property: "og:type", content: "website" },
+      { name: "twitter:card", content: "summary" },
+      { name: "robots", content: "noindex,nofollow" },
+    ],
+  }),
+  component: BthDashboardPage,
+});
+
+const STATUS_COPY = {
+  offline: { title: "البث متوقف", code: "OFFLINE", detail: "لا يوجد بث منشور للجمهور حالياً." },
+  waiting: { title: "بانتظار المذيع", code: "WAITING", detail: "البث منشور، لكن جهاز المذيع غير متصل الآن." },
+  live: { title: "البث مباشر الآن", code: "LIVE", detail: "جهاز المذيع متصل والبث متاح للجمهور." },
+  link: { title: "بث الرابط مفعّل", code: "LINK LIVE", detail: "رابط البث منشور للجمهور على صفحة المشاهدة." },
+} as const;
+
+function formatDate(value: string | undefined): string {
+  if (!value) return "—";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "—";
+  return new Intl.DateTimeFormat("ar-SA", { dateStyle: "medium", timeStyle: "short" }).format(date);
+}
+
+function BthDashboardPage() {
+  const { user, ready } = useMember();
+  const session = useBthSession();
+  const stopBroadcast = useServerFn(saveBthPublicBroadcast);
+  const [checked, setChecked] = useState<{ userId: string; admin: boolean } | null>(null);
+  const [publicState, setPublicState] = useState<BthPublicBroadcast | null>(null);
+  const [buttonLabels, setButtonLabels] = useState<BthButtonLabels>({ ...DEFAULT_BTH_BUTTON_LABELS });
+  const [appName, setAppName] = useState<BthAppName>({ ...DEFAULT_BTH_APP_NAME });
+  const { presenceViewers, hostOnline } = session;
+  const [loading, setLoading] = useState(true);
+  const [stopping, setStopping] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [error, setError] = useState("");
+
+  const verified = Boolean(user && checked?.userId === user.id && checked.admin);
+
+  useEffect(() => {
+    setChecked(null);
+    if (!user) return;
+    let active = true;
+    void supabase.rpc("has_role", { _user_id: user.id, _role: "admin" }).then(({ data, error: roleError }) => {
+      if (active) setChecked({ userId: user.id, admin: !roleError && data === true });
+    });
+    return () => { active = false; };
+  }, [user]);
+
+  const loadState = useCallback(async () => {
+    setLoading(true);
+    const { data, error: readError } = await supabase
+      .from("site_settings")
+      .select("key, value")
+      .in("key", ["bth_public_stream", BTH_LABELS_SETTING_KEY, BTH_APP_NAME_SETTING_KEY]);
+    if (readError) setError("تعذر تحديث حالة البث حالياً.");
+    else {
+      const streamRow = data?.find((row) => row.key === "bth_public_stream");
+      const labelsRow = data?.find((row) => row.key === BTH_LABELS_SETTING_KEY);
+      const appNameRow = data?.find((row) => row.key === BTH_APP_NAME_SETTING_KEY);
+      setPublicState(normalizeBthPublicBroadcast(streamRow?.value));
+      setButtonLabels(normalizeBthButtonLabels(labelsRow?.value));
+      setAppName(normalizeBthAppName(appNameRow?.value));
+      setError("");
+    }
+    setLoading(false);
+  }, []);
+
+  useEffect(() => {
+    if (!verified) return;
+    void loadState();
+    setBthMonitorMounted(true);
+    const channel = supabase
+      .channel(BTH_NOTIFY_CHANNEL, { config: { broadcast: { self: false } } })
+      .on("broadcast", { event: "public-refresh" }, () => { void loadState(); })
+      .subscribe();
+    return () => {
+      setBthMonitorMounted(false);
+      void supabase.removeChannel(channel);
+    };
+  }, [loadState, verified]);
+
+  if (!ready || (user && checked?.userId !== user.id)) {
+    return <div className="bth-studio bth-dashboard-loading" role="status">جارٍ التحقق من دخول المالك…</div>;
+  }
+  if (!user || !checked?.admin) {
+    return <div className="bth-studio"><div className="bth-dashboard-login"><AdminPasswordLogin /></div></div>;
+  }
+
+  const status = getBthOperationalStatus(publicState, hostOnline || (session.audienceLive && publicState?.active === true));
+  const copy = STATUS_COPY[status];
+  const viewerCount = publicState?.active ? Math.max(presenceViewers, session.audienceLive ? session.peerCount : 0) : 0;
+  const shareUrl = getBthShareUrl(window.location.origin, window.location.hostname);
+  const stateDate = publicState?.active ? publicState.startedAt : publicState?.updatedAt;
+  const chipState = status === "live" ? "live" : status === "waiting" ? "loading" : status === "link" ? "preview" : "idle";
+
+  async function copyLink() {
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2200);
+    } catch {
+      setError("تعذر نسخ الرابط؛ انسخه من صفحة البث مباشرة.");
+    }
+  }
+
+  async function stopPublicBroadcast() {
+    setStopping(true);
+    setError("");
+    try {
+      const result = await stopBroadcast({ data: { action: "stop" } });
+      setPublicState(result.state);
+      setBthPublicState(result.state);
+      if (getBthSession().audienceLive) stopBthSessionBroadcaster();
+      await notifyBthPublicRefresh();
+    } catch {
+      setError("تعذر إيقاف البث؛ حاول مرة أخرى.");
+    } finally {
+      setStopping(false);
+    }
+  }
+
+  return (
+    <div className="bth-studio bth-dashboard" dir="rtl">
+      <header className="bth-topbar">
+        <div className="bth-topbar-inner">
+          <div className="bth-brand">
+            <div className="bth-brand-mark" aria-hidden="true"><span className="bth-brand-wave" /><LayoutDashboard className="h-4 w-4" /></div>
+            <div className="bth-brand-text">
+              <div className="bth-wordmark" dir="ltr"><span>ALMOGHANI</span><strong>LIVE</strong></div>
+              <span className="bth-brand-sub">لوحة البث</span>
+            </div>
+            <span className="bth-status-chip" data-state={chipState} role="status"><span className="bth-status-dot" />{copy.title}</span>
+          </div>
+          <nav className="bth-shortcuts" aria-label="اختصارات لوحة البث">
+            <Link to="/bth" className="bth-shortcut-btn bth-shortcut-silver"><MonitorPlay className="h-3.5 w-3.5" />فتح البث</Link>
+            <Link to="/admin" className="bth-shortcut-btn bth-shortcut-gold"><ShieldCheck className="h-3.5 w-3.5" />لوحة الموقع</Link>
+          </nav>
+        </div>
+      </header>
+
+      <main className="bth-main bth-dashboard-main">
+        <section className="bth-dashboard-hero" data-status={status}>
+          <div className="bth-dashboard-signal" aria-hidden="true"><span /><span /><Radio /></div>
+          <div className="bth-dashboard-hero-copy">
+            <span className="bth-dashboard-eyebrow">حالة البث الحقيقية</span>
+            <h1>{copy.title}</h1>
+            <p>{copy.detail}</p>
+          </div>
+          <div className="bth-dashboard-viewers" aria-live="polite">
+            <Eye />
+            <strong>{viewerCount}</strong>
+            <span>{formatBthViewerCount(viewerCount)}</span>
+            <small>متصلون الآن</small>
+          </div>
+        </section>
+
+        <section className="bth-dashboard-stats" aria-label="تفاصيل البث">
+          <article><span>مصدر البث</span><strong>{publicState?.active ? publicState.label : "لا يوجد بث"}</strong><small>{publicState?.active ? publicState.mode === "webrtc" ? "من شاشة أو كاميرا المذيع" : "من رابط خارجي" : "متوقف"}</small></article>
+          <article><span>حالة المذيع</span><strong>{publicState?.active && publicState.mode === "webrtc" ? hostOnline || session.audienceLive ? "متصل" : "غير متصل" : publicState?.active ? "الرابط منشور" : "متوقف"}</strong><small>تتحدث الحالة تلقائياً</small></article>
+          <article><span>{publicState?.active ? "وقت بدء البث" : "آخر تحديث"}</span><strong>{formatDate(stateDate)}</strong><small>بتوقيت جهازك</small></article>
+        </section>
+
+        <BthBroadcastControls labels={buttonLabels} onPublished={() => void loadState()} />
+
+        <section className="bth-dashboard-actions" aria-label="إجراءات البث">
+          <Link to="/bth" className="bth-gold-btn bth-dashboard-action"><Radio />فتح صفحة البث</Link>
+          <button type="button" className="bth-action-btn bth-action-silver" onClick={() => void loadState()} disabled={loading}><RefreshCw className={loading ? "bth-spin" : ""} />{loading ? "جارٍ التحديث…" : "تحديث الحالة"}</button>
+          <button type="button" className="bth-action-btn bth-action-silver" onClick={() => void copyLink()}>{copied ? <Check /> : <Copy />}{copied ? "تم نسخ الرابط" : "نسخ رابط البث"}</button>
+          {publicState?.active && <button type="button" className="bth-action-btn bth-action-live" onClick={() => void stopPublicBroadcast()} disabled={stopping}><Square />{stopping ? "جارٍ الإيقاف…" : "إنهاء بث الجمهور"}</button>}
+        </section>
+
+        {error && <p className="bth-form-error" role="alert">{error}</p>}
+
+        <BthAiChat userId={user.id} />
+        <BthLabelsEditor labels={buttonLabels} onSaved={setButtonLabels} />
+        <BthAppNameEditor appName={appName} onSaved={setAppName} />
+
+        <p className="bth-dashboard-note">عدد المشاهدين يُحسب من المتصلين الفعليين بصفحة البث فقط، ولا يتضمن المالك أو الزيارات السابقة.</p>
+      </main>
+    </div>
+  );
+}
